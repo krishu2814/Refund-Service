@@ -1,0 +1,30 @@
+{
+  "name": "refund-service",
+  "version": "1.0.0",
+  "description": "Refund, Return & RMA Microservice for NexStore Ecommerce Platform",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "nodemon src/index.js"
+  },
+  "keywords": [
+    "microservice",
+    "refunds",
+    "returns",
+    "rma",
+    "ecommerce"
+  ],
+  "author": "Krishu Kumar",
+  "license": "ISC",
+  "dependencies": {
+    "amqplib": "^2.0.1",
+    "axios": "^1.14.0",
+    "dotenv": "^17.4.1",
+    "express": "^5.2.1",
+    "jsonwebtoken": "^9.0.3",
+    "mongoose": "^9.4.1"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.14"
+  }
+}
