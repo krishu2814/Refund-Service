@@ -1,11 +1,12 @@
 const ReturnService = require("../service/return-service");
+const { AppError } = require("../utils/errors/app-error");
 
 class ReturnController {
   constructor() {
     this.returnService = new ReturnService();
   }
 
-  async createReturn(req, res) {
+  async createReturn(req, res, next) {
     try {
       const userId = req.user.id || req.user.userId;
       const authorization = req.headers.authorization;
@@ -23,17 +24,11 @@ class ReturnController {
         error: {},
       });
     } catch (error) {
-      console.error("Error creating return request:", error.message);
-      return res.status(400).json({
-        success: false,
-        message: error.message || "Failed to create return request",
-        data: {},
-        error: error.message,
-      });
+      return next(error);
     }
   }
 
-  async getReturnById(req, res) {
+  async getReturnById(req, res, next) {
     try {
       const returnId = req.params.id;
       const userId = req.user.id || req.user.userId;
@@ -52,18 +47,11 @@ class ReturnController {
         error: {},
       });
     } catch (error) {
-      console.error("Error fetching return request:", error.message);
-      const statusCode = error.message.includes("not found") ? 404 : 403;
-      return res.status(statusCode).json({
-        success: false,
-        message: error.message || "Failed to fetch return request",
-        data: {},
-        error: error.message,
-      });
+      return next(error);
     }
   }
 
-  async getUserReturns(req, res) {
+  async getUserReturns(req, res, next) {
     try {
       const userId = req.user.id || req.user.userId;
       const returns = await this.returnService.getUserReturns(userId);
@@ -75,17 +63,11 @@ class ReturnController {
         error: {},
       });
     } catch (error) {
-      console.error("Error fetching user returns:", error.message);
-      return res.status(500).json({
-        success: false,
-        message: error.message || "Failed to fetch user returns",
-        data: {},
-        error: error.message,
-      });
+      return next(error);
     }
   }
 
-  async getOrderReturns(req, res) {
+  async getOrderReturns(req, res, next) {
     try {
       const orderId = req.params.orderId;
       const returns = await this.returnService.getOrderReturns(orderId);
@@ -97,17 +79,11 @@ class ReturnController {
         error: {},
       });
     } catch (error) {
-      console.error("Error fetching order returns:", error.message);
-      return res.status(500).json({
-        success: false,
-        message: error.message || "Failed to fetch order returns",
-        data: {},
-        error: error.message,
-      });
+      return next(error);
     }
   }
 
-  async getAllReturns(req, res) {
+  async getAllReturns(req, res, next) {
     try {
       const filter = req.query || {};
       const returns = await this.returnService.getAllReturns(filter);
@@ -119,17 +95,11 @@ class ReturnController {
         error: {},
       });
     } catch (error) {
-      console.error("Error fetching all returns:", error.message);
-      return res.status(500).json({
-        success: false,
-        message: error.message || "Failed to fetch all returns",
-        data: {},
-        error: error.message,
-      });
+      return next(error);
     }
   }
 
-  async schedulePickup(req, res) {
+  async schedulePickup(req, res, next) {
     try {
       const returnId = req.params.id;
       const userId = req.user.id || req.user.userId;
@@ -149,17 +119,11 @@ class ReturnController {
         error: {},
       });
     } catch (error) {
-      console.error("Error scheduling pickup:", error.message);
-      return res.status(400).json({
-        success: false,
-        message: error.message || "Failed to schedule pickup",
-        data: {},
-        error: error.message,
-      });
+      return next(error);
     }
   }
 
-  async recordItemInspection(req, res) {
+  async recordItemInspection(req, res, next) {
     try {
       const returnId = req.params.id;
       const returnRecord = await this.returnService.recordItemInspection(
@@ -174,17 +138,11 @@ class ReturnController {
         error: {},
       });
     } catch (error) {
-      console.error("Error recording inspection:", error.message);
-      return res.status(400).json({
-        success: false,
-        message: error.message || "Failed to record item inspection",
-        data: {},
-        error: error.message,
-      });
+      return next(error);
     }
   }
 
-  async processRefund(req, res) {
+  async processRefund(req, res, next) {
     try {
       const returnId = req.params.id;
       const returnRecord = await this.returnService.processRefund(
@@ -199,17 +157,11 @@ class ReturnController {
         error: {},
       });
     } catch (error) {
-      console.error("Error processing refund:", error.message);
-      return res.status(400).json({
-        success: false,
-        message: error.message || "Failed to process refund",
-        data: {},
-        error: error.message,
-      });
+      return next(error);
     }
   }
 
-  async getShippingLabel(req, res) {
+  async getShippingLabel(req, res, next) {
     try {
       const returnId = req.params.id;
       const userId = req.user.id || req.user.userId;
@@ -228,13 +180,7 @@ class ReturnController {
         error: {},
       });
     } catch (error) {
-      console.error("Error retrieving shipping label:", error.message);
-      return res.status(400).json({
-        success: false,
-        message: error.message || "Failed to retrieve shipping label",
-        data: {},
-        error: error.message,
-      });
+      return next(error);
     }
   }
 }
