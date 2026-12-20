@@ -5,6 +5,7 @@ const PaymentClient = require("../clients/payment-client");
 const PaymentGateway = require("../utils/payment-gateway");
 const ShippingLabelUtil = require("../utils/shipping-label");
 const RefundPolicyEngine = require("./refund-policy-engine");
+const { recordPolicyDecision, recordGatewayFailure, recordHumanReview } = require("../utils/metrics");
 const { publishEvent } = require("../config/rabbitmq");
 const { DEFAULT_CURRENCY } = require("../config/serverConfig");
 const {
@@ -408,6 +409,9 @@ class ReturnService {
       returnId: returnRecord._id,
       orderId: returnRecord.orderId,
       userId: returnRecord.userId,
+      items: returnRecord.items,
+      reasonCategory: returnRecord.reasonCategory || "OTHER",
+      itemCondition: returnRecord.inspectionDetails?.itemCondition || null,
       refundAmount,
       currency,
       refundType,
@@ -616,6 +620,8 @@ class ReturnService {
           idempotencyKey: idempotencyKey || `auto_${orderId}_${Date.now()}`,
         });
 
+        recordPolicyDecision("AUTO_APPROVED");
+
         const returnRecord = await this.returnRepository.createReturn({
           ...baseRecord,
           status: "REFUND_PROCESSED",
@@ -631,6 +637,9 @@ class ReturnService {
           returnId: returnRecord._id,
           orderId: returnRecord.orderId,
           userId: returnRecord.userId,
+          items: returnRecord.items,
+          reasonCategory: returnRecord.reasonCategory || "OTHER",
+          itemCondition: returnRecord.inspectionDetails?.itemCondition || null,
           refundAmount: authoritativeAmount,
           currency,
           refundType: returnRecord.refundType,
@@ -648,6 +657,8 @@ class ReturnService {
           returnRecord,
         };
       } catch (gatewayErr) {
+        recordGatewayFailure();
+        recordPolicyDecision("ESCALATED_TO_HUMAN");
         // Fail safe: if payment gateway refund fails, route to human review instead of failing silently
         const escalatedRecord = await this.returnRepository.createReturn({
           ...baseRecord,
@@ -686,6 +697,7 @@ class ReturnService {
     }
 
     if (verdict.decision === "DENIED") {
+      recordPolicyDecision("DENIED");
       const deniedRecord = await this.returnRepository.createReturn({
         ...baseRecord,
         status: "REJECTED",
@@ -716,6 +728,7 @@ class ReturnService {
     }
 
     // Default safe path: ESCALATED_TO_HUMAN
+    recordPolicyDecision("ESCALATED_TO_HUMAN");
     const escalatedRecord = await this.returnRepository.createReturn({
       ...baseRecord,
       status: "PENDING_HUMAN_REVIEW",
@@ -801,12 +814,16 @@ class ReturnService {
       resolutionNotes: String(reviewData.resolutionNotes || "Approved after human review").slice(0, 1000),
     };
     await returnRecord.save();
+    recordHumanReview("APPROVED");
 
     await this.eventPublisher("REFUND_PROCESSED", {
       event: "REFUND_PROCESSED",
       returnId: returnRecord._id,
       orderId: returnRecord.orderId,
       userId: returnRecord.userId,
+      items: returnRecord.items,
+      reasonCategory: returnRecord.reasonCategory || "OTHER",
+      itemCondition: returnRecord.inspectionDetails?.itemCondition || null,
       refundAmount,
       currency,
       refundType,
@@ -841,6 +858,7 @@ class ReturnService {
       resolutionNotes: notes,
     };
     await returnRecord.save();
+    recordHumanReview("REJECTED");
 
     await this.eventPublisher("REFUND_DENIED", {
       event: "REFUND_DENIED",

@@ -14,6 +14,7 @@ router.get("/health", (req, res) => {
     timestamp: new Date().toISOString(),
   });
 });
+router.get("/metrics", returnController.metrics.bind(returnController));
 
 // Return & Refund Endpoints (static paths before /:id)
 router.post("/", Authentication, returnController.createReturn.bind(returnController));

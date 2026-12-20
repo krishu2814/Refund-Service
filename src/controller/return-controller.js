@@ -1,5 +1,6 @@
 const ReturnService = require("../service/return-service");
 const { AppError } = require("../utils/errors/app-error");
+const { renderPrometheusMetrics } = require("../utils/metrics");
 
 class ReturnController {
   constructor() {
@@ -283,6 +284,11 @@ class ReturnController {
     } catch (error) {
       return next(error);
     }
+  }
+
+  async metrics(req, res) {
+    res.setHeader("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+    return res.status(200).send(renderPrometheusMetrics());
   }
 }
 
