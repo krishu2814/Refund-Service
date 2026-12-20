@@ -590,6 +590,7 @@ class ReturnService {
       refundType: authoritativeAmount >= Number(order.totalAmount || 0) ? "FULL" : "PARTIAL",
       paymentMethod: payment?.paymentMethod || order.paymentMethod || "CARD",
       paymentGateway: payment?.gateway || order.paymentGateway || "Original_Payment",
+      originalPaymentId: payment?.gatewayPaymentId || payment?.transactionId || null,
       pickupDetails: {
         pickupAddress: pickupAddress || order.deliveryAddress || "Customer Address",
         courierPartner: "Standard Logistics",
@@ -798,7 +799,7 @@ class ReturnService {
       amount: refundAmount,
       currency,
       paymentGateway: reviewData.paymentGateway || returnRecord.paymentGateway || "Original_Payment",
-      originalPaymentId: reviewData.originalPaymentId || returnRecord.orderId,
+      originalPaymentId: reviewData.originalPaymentId || returnRecord.originalPaymentId || returnRecord.orderId,
       idempotencyKey,
     });
 

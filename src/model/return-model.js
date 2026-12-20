@@ -164,6 +164,9 @@ const returnSchema = new mongoose.Schema(
     refundTransactionId: {
       type: String,
     },
+    originalPaymentId: {
+      type: String,
+    },
     idempotencyKey: {
       type: String,
       unique: true,
