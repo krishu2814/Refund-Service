@@ -11,5 +11,7 @@ module.exports = {
   EXCHANGE_NAME: process.env.EXCHANGE_NAME || "ecommerce_events",
   STRIPE_SECRET_KEY: process.env.STRIPE_SECRET_KEY || "",
   RAZORPAY_KEY_ID: process.env.RAZORPAY_KEY_ID || "",
-  RAZORPAY_KEY_SECRET: process.env.RAZORPAY_KEY_SECRET || ""
+  RAZORPAY_KEY_SECRET: process.env.RAZORPAY_KEY_SECRET || "",
+  DEFAULT_CURRENCY: process.env.DEFAULT_CURRENCY || "INR",
+  INTERNAL_SERVICE_SECRET: process.env.INTERNAL_SERVICE_SECRET || "",
 };

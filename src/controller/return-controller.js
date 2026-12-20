@@ -13,7 +13,10 @@ class ReturnController {
 
       const returnRecord = await this.returnService.createReturnRequest(
         userId,
-        req.body,
+        {
+          ...req.body,
+          correlationId: req.correlationId || req.headers["x-correlation-id"] || req.body.correlationId,
+        },
         authorization
       );
 
@@ -70,7 +73,15 @@ class ReturnController {
   async getOrderReturns(req, res, next) {
     try {
       const orderId = req.params.orderId;
-      const returns = await this.returnService.getOrderReturns(orderId);
+      const userId = req.user.id || req.user.userId;
+      const userRole = req.user.role;
+      const authorization = req.headers.authorization;
+      const returns = await this.returnService.getOrderReturns(
+        orderId,
+        userId,
+        userRole,
+        authorization
+      );
 
       return res.status(200).json({
         success: true,
@@ -145,9 +156,10 @@ class ReturnController {
   async processRefund(req, res, next) {
     try {
       const returnId = req.params.id;
+      const idempotencyKey = req.headers["idempotency-key"] || req.body.idempotencyKey;
       const returnRecord = await this.returnService.processRefund(
         returnId,
-        req.body
+        { ...req.body, idempotencyKey }
       );
 
       return res.status(200).json({

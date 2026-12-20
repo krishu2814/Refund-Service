@@ -59,6 +59,12 @@ const returnSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    currency: {
+      type: String,
+      default: "INR",
+      uppercase: true,
+      trim: true,
+    },
     refundType: {
       type: String,
       enum: ["FULL", "PARTIAL"],
@@ -70,11 +76,26 @@ const returnSchema = new mongoose.Schema(
     },
     paymentGateway: {
       type: String,
-      enum: ["Stripe", "Razorpay", "PayPal", "Original_Payment"],
+      enum: [
+        "Stripe",
+        "Razorpay",
+        "PayPal",
+        "Original_Payment",
+        "STRIPE",
+        "RAZORPAY",
+        "COD",
+        "SIMULATOR",
+      ],
       default: "Original_Payment",
     },
     refundTransactionId: {
       type: String,
+    },
+    idempotencyKey: {
+      type: String,
+      unique: true,
+      sparse: true,
+      index: true,
     },
     pickupDetails: {
       pickupAddress: { type: String },

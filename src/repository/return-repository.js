@@ -17,6 +17,11 @@ class ReturnRepository {
     return await Return.find({ orderId }).sort({ createdAt: -1 });
   }
 
+  async getReturnByIdempotencyKey(idempotencyKey) {
+    if (!idempotencyKey) return null;
+    return await Return.findOne({ idempotencyKey });
+  }
+
   async getAllReturns(filter = {}) {
     return await Return.find(filter).sort({ createdAt: -1 });
   }

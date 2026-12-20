@@ -3,65 +3,150 @@ const OrderClient = require("../clients/order-client");
 const PaymentGateway = require("../utils/payment-gateway");
 const ShippingLabelUtil = require("../utils/shipping-label");
 const { publishEvent } = require("../config/rabbitmq");
+const { DEFAULT_CURRENCY } = require("../config/serverConfig");
+const {
+  BadRequestError,
+  ForbiddenError,
+  NotFoundError,
+  ConflictError,
+} = require("../utils/errors/app-error");
+
+const roundMoney = (val) => Math.round(Number(val) * 100) / 100;
 
 class ReturnService {
-  constructor() {
-    this.returnRepository = new ReturnRepository();
-    this.orderClient = new OrderClient();
+  constructor({ returnRepository, orderClient, paymentGateway, eventPublisher } = {}) {
+    this.returnRepository = returnRepository || new ReturnRepository();
+    this.orderClient = orderClient || new OrderClient();
+    this.paymentGateway = paymentGateway || PaymentGateway;
+    this.eventPublisher = eventPublisher || publishEvent;
+  }
+
+  _buildAuthoritativeItemsAndAmount(order, requestedItems, existingReturns = []) {
+    const orderItemMap = new Map();
+    for (const orderItem of order.items || []) {
+      const pid = String(orderItem.productId);
+      const current = orderItemMap.get(pid) || {
+        productId: pid,
+        name: orderItem.name || "Order Item",
+        price: Number(orderItem.price),
+        orderedQuantity: 0,
+      };
+      current.orderedQuantity += Number(orderItem.quantity) || 0;
+      orderItemMap.set(pid, current);
+    }
+
+    // Track quantities already claimed by non-cancelled, non-rejected returns
+    const alreadyReturnedQty = new Map();
+    let alreadyRefundedOrPending = 0;
+    for (const ret of existingReturns) {
+      if (ret.status === "REJECTED" || ret.status === "CANCELLED") continue;
+      alreadyRefundedOrPending +=
+        ret.status === "REFUND_PROCESSED"
+          ? Number(ret.refundAmount || 0)
+          : Number(ret.originalAmount || 0);
+      for (const item of ret.items || []) {
+        const pid = String(item.productId);
+        alreadyReturnedQty.set(pid, (alreadyReturnedQty.get(pid) || 0) + (Number(item.quantity) || 0));
+      }
+    }
+
+    const authoritativeItems = [];
+    let rawSubtotal = 0;
+    const requestedQtyByProduct = new Map();
+
+    for (const reqItem of requestedItems) {
+      const pid = String(reqItem.productId || "");
+      const qty = Number(reqItem.quantity);
+      if (!pid || !Number.isInteger(qty) || qty < 1) {
+        throw new BadRequestError("Each return item must include a valid productId and positive integer quantity");
+      }
+
+      const orderItem = orderItemMap.get(pid);
+      if (!orderItem) {
+        throw new BadRequestError(`Item '${pid}' does not exist on order ${order._id || order.id}`);
+      }
+
+      const nextRequestedTotal = (requestedQtyByProduct.get(pid) || 0) + qty;
+      const alreadyQty = alreadyReturnedQty.get(pid) || 0;
+      if (alreadyQty + nextRequestedTotal > orderItem.orderedQuantity) {
+        throw new ConflictError(
+          `Return quantity for item '${pid}' exceeds remaining returnable quantity (${Math.max(0, orderItem.orderedQuantity - alreadyQty)})`
+        );
+      }
+
+      requestedQtyByProduct.set(pid, nextRequestedTotal);
+      rawSubtotal += orderItem.price * qty;
+      authoritativeItems.push({
+        productId: pid,
+        name: orderItem.name,
+        quantity: qty,
+        price: orderItem.price,
+      });
+    }
+
+    // Prorate coupon discount across returned items so refunds never exceed what the customer paid
+    const orderOriginalTotal =
+      Number(order.originalAmount) > 0
+        ? Number(order.originalAmount)
+        : (order.items || []).reduce(
+            (sum, item) => sum + (Number(item.price) || 0) * (Number(item.quantity) || 0),
+            0
+          );
+    const orderPaidTotal = Number(order.totalAmount);
+    const discountRatio =
+      orderOriginalTotal > 0 && Number.isFinite(orderPaidTotal) && orderPaidTotal < orderOriginalTotal
+        ? orderPaidTotal / orderOriginalTotal
+        : 1;
+
+    const remainingRefundable = Number.isFinite(orderPaidTotal)
+      ? Math.max(0, roundMoney(orderPaidTotal - alreadyRefundedOrPending))
+      : roundMoney(rawSubtotal * discountRatio);
+
+    const authoritativeAmount = Math.min(roundMoney(rawSubtotal * discountRatio), remainingRefundable);
+
+    if (authoritativeAmount <= 0) {
+      throw new ConflictError("No refundable balance remains for this order");
+    }
+
+    return { authoritativeItems, authoritativeAmount, remainingRefundable };
   }
 
   async createReturnRequest(userId, data, authorization) {
-    const { orderId, items, reason, pickupAddress } = data;
+    const { orderId, items, reason, pickupAddress, correlationId } = data;
 
     if (!orderId) {
-      throw new Error("Order ID is required");
+      throw new BadRequestError("Order ID is required");
     }
 
     if (!items || !Array.isArray(items) || items.length === 0) {
-      throw new Error("At least one item must be selected for return");
+      throw new BadRequestError("At least one item must be selected for return");
     }
 
     if (!reason || reason.trim().length === 0) {
-      throw new Error("Return reason is required");
+      throw new BadRequestError("Return reason is required");
     }
 
-    // 1. Fetch Order Details from Order Service
-    let order;
-    try {
-      order = await this.orderClient.getOrder(orderId, authorization);
-    } catch (error) {
-      console.warn("Could not fetch order from Order Service, using payload data:", error.message);
-      // Fallback for tests or disconnected mode
-      order = {
-        _id: orderId,
-        userId,
-        orderStatus: data.orderStatus || "CONFIRMED",
-        paymentStatus: data.paymentStatus || "SUCCESS",
-        totalAmount: data.originalAmount || items.reduce((sum, i) => sum + (i.price * i.quantity), 0),
-        items: items
-      };
-    }
+    // 1. Fetch Authoritative Order Details from Order Service (fail closed)
+    const order = await this.orderClient.getOrder(orderId, authorization, correlationId);
 
     if (!order) {
-      throw new Error("Order not found");
+      throw new NotFoundError("Order not found");
     }
 
     if (String(order.userId) !== String(userId)) {
-      throw new Error("Order does not belong to this user");
+      throw new ForbiddenError("Order does not belong to this user");
     }
 
     if (order.orderStatus === "CANCELLED" || order.paymentStatus === "FAILED") {
-      throw new Error("Cannot request return for a cancelled or unpaid order");
+      throw new BadRequestError("Cannot request return for a cancelled or unpaid order");
     }
 
-    // 2. Calculate Total Returnable Amount
-    const calculatedAmount = items.reduce((total, item) => {
-      const price = Number(item.price) || 0;
-      const quantity = Number(item.quantity) || 1;
-      return total + price * quantity;
-    }, 0);
+    // 2. Check existing returns and compute authoritative refundable amount from Order items
+    const existingReturns = await this.returnRepository.getReturnsByOrderId(orderId);
+    const { authoritativeItems, authoritativeAmount } =
+      this._buildAuthoritativeItemsAndAmount(order, items, existingReturns);
 
-    const originalAmount = calculatedAmount > 0 ? calculatedAmount : (order.totalAmount || 0);
+    const currency = (order.currency || DEFAULT_CURRENCY || "INR").toUpperCase();
 
     // 3. Generate Shipping Label
     const shippingLabel = ShippingLabelUtil.generateLabel({
@@ -70,24 +155,25 @@ class ReturnService {
       pickupAddress: pickupAddress || "Customer Address on file"
     });
 
-    // 4. Persist Return Request
+    // 4. Persist Return Request using server-derived items, price, and currency
     const returnRecord = await this.returnRepository.createReturn({
       orderId,
       userId,
-      items,
-      reason,
+      items: authoritativeItems,
+      reason: reason.trim(),
       status: "RETURN_REQUESTED",
-      originalAmount,
-      refundAmount: originalAmount,
+      originalAmount: authoritativeAmount,
+      refundAmount: authoritativeAmount,
+      currency,
       refundType: "FULL",
       paymentMethod: order.paymentMethod || "CARD",
-      paymentGateway: "Original_Payment",
+      paymentGateway: order.paymentGateway || "Original_Payment",
       pickupDetails: {
         pickupAddress: pickupAddress || "Customer Address",
         courierPartner: "Standard Logistics"
       },
       shippingLabel,
-      correlationId: data.correlationId
+      correlationId,
     });
 
     // Update labelId with real return ID
@@ -95,7 +181,7 @@ class ReturnService {
     await returnRecord.save();
 
     // 5. Publish RETURN_REQUESTED event to RabbitMQ
-    await publishEvent("RETURN_REQUESTED", {
+    await this.eventPublisher("RETURN_REQUESTED", {
       event: "RETURN_REQUESTED",
       returnId: returnRecord._id,
       orderId: returnRecord.orderId,
@@ -103,6 +189,8 @@ class ReturnService {
       items: returnRecord.items,
       reason: returnRecord.reason,
       originalAmount: returnRecord.originalAmount,
+      currency,
+      correlationId,
       timestamp: new Date().toISOString()
     });
 
@@ -126,7 +214,16 @@ class ReturnService {
     return await this.returnRepository.getReturnsByUserId(userId);
   }
 
-  async getOrderReturns(orderId) {
+  async getOrderReturns(orderId, userId, userRole, authorization) {
+    if (userRole !== "admin") {
+      const order = await this.orderClient.getOrder(orderId, authorization);
+      if (!order) {
+        throw new NotFoundError("Order not found");
+      }
+      if (String(order.userId) !== String(userId)) {
+        throw new ForbiddenError("Access denied to returns for this order");
+      }
+    }
     return await this.returnRepository.getReturnsByOrderId(orderId);
   }
 
@@ -162,7 +259,7 @@ class ReturnService {
     returnRecord.status = "PICKUP_SCHEDULED";
     await returnRecord.save();
 
-    await publishEvent("RETURN_PICKUP_SCHEDULED", {
+    await this.eventPublisher("RETURN_PICKUP_SCHEDULED", {
       event: "RETURN_PICKUP_SCHEDULED",
       returnId: returnRecord._id,
       orderId: returnRecord.orderId,
@@ -199,7 +296,7 @@ class ReturnService {
     returnRecord.status = isPassed ? "ITEM_INSPECTED" : "REJECTED";
     await returnRecord.save();
 
-    await publishEvent("RETURN_INSPECTED", {
+    await this.eventPublisher("RETURN_INSPECTED", {
       event: "RETURN_INSPECTED",
       returnId: returnRecord._id,
       orderId: returnRecord.orderId,
@@ -214,25 +311,33 @@ class ReturnService {
   }
 
   async processRefund(returnId, refundData = {}) {
+    const idempotencyKey = refundData.idempotencyKey || null;
+    if (idempotencyKey) {
+      const existingByKey = await this.returnRepository.getReturnByIdempotencyKey(idempotencyKey);
+      if (existingByKey && existingByKey.status === "REFUND_PROCESSED") {
+        return existingByKey;
+      }
+    }
+
     const returnRecord = await this.returnRepository.getReturnById(returnId);
     if (!returnRecord) {
-      throw new Error("Return request not found");
+      throw new NotFoundError("Return request not found");
     }
 
     if (returnRecord.status === "REFUND_PROCESSED") {
-      throw new Error("Return request has already been refunded");
+      throw new ConflictError("Return request has already been refunded");
     }
 
     if (returnRecord.status === "REJECTED") {
-      throw new Error("Cannot refund a rejected return request");
+      throw new BadRequestError("Cannot refund a rejected return request");
     }
 
     if (returnRecord.status === "CANCELLED") {
-      throw new Error("Cannot refund a cancelled return request");
+      throw new BadRequestError("Cannot refund a cancelled return request");
     }
 
     if (returnRecord.status !== "ITEM_INSPECTED") {
-      throw new Error(`Cannot process refund. Current status is ${returnRecord.status}, expected ITEM_INSPECTED`);
+      throw new BadRequestError(`Cannot process refund. Current status is ${returnRecord.status}, expected ITEM_INSPECTED`);
     }
 
     // 1. Calculate Refund Amount (Full or Partial)
@@ -241,27 +346,33 @@ class ReturnService {
 
     if (refundType === "PARTIAL") {
       if (refundData.refundAmount === undefined || refundData.refundAmount === null) {
-        throw new Error("Refund amount is required for partial refunds");
+        throw new BadRequestError("Refund amount is required for partial refunds");
       }
-      refundAmount = Number(refundData.refundAmount);
+      refundAmount = roundMoney(refundData.refundAmount);
 
       if (isNaN(refundAmount) || refundAmount <= 0) {
-        throw new Error("Refund amount must be a positive number");
+        throw new BadRequestError("Refund amount must be a positive number");
       }
 
       if (refundAmount > returnRecord.originalAmount) {
-        throw new Error(`Refund amount ($${refundAmount}) cannot exceed original order amount ($${returnRecord.originalAmount})`);
+        throw new BadRequestError(
+          `Refund amount (${refundAmount}) cannot exceed returnable amount (${returnRecord.originalAmount})`
+        );
       }
     } else {
       // FULL refund
-      refundAmount = returnRecord.originalAmount;
+      refundAmount = roundMoney(returnRecord.originalAmount);
     }
 
-    // 2. Execute Payment Gateway Refund
-    const gatewayResult = await PaymentGateway.processRefund({
+    const currency = (returnRecord.currency || DEFAULT_CURRENCY || "INR").toUpperCase();
+
+    // 2. Execute Payment Gateway Refund (fails closed if live gateway errors)
+    const gatewayResult = await this.paymentGateway.processRefund({
       amount: refundAmount,
+      currency,
       paymentGateway: refundData.paymentGateway || returnRecord.paymentGateway || "Original_Payment",
       originalPaymentId: refundData.originalPaymentId || returnRecord.orderId,
+      idempotencyKey,
       simulateFailure: Boolean(refundData.simulateFailure)
     });
 
@@ -269,20 +380,26 @@ class ReturnService {
     returnRecord.status = "REFUND_PROCESSED";
     returnRecord.refundAmount = refundAmount;
     returnRecord.refundType = refundType;
+    returnRecord.currency = currency;
     returnRecord.paymentGateway = gatewayResult.gateway;
     returnRecord.refundTransactionId = gatewayResult.refundTransactionId;
+    if (idempotencyKey) {
+      returnRecord.idempotencyKey = idempotencyKey;
+    }
     await returnRecord.save();
 
     // 4. Publish REFUND_PROCESSED event to RabbitMQ
-    await publishEvent("REFUND_PROCESSED", {
+    await this.eventPublisher("REFUND_PROCESSED", {
       event: "REFUND_PROCESSED",
       returnId: returnRecord._id,
       orderId: returnRecord.orderId,
       userId: returnRecord.userId,
       refundAmount,
+      currency,
       refundType,
       refundTransactionId: gatewayResult.refundTransactionId,
       paymentGateway: gatewayResult.gateway,
+      correlationId: returnRecord.correlationId,
       timestamp: new Date().toISOString()
     });
 

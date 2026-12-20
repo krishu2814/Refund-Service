@@ -1,5 +1,19 @@
+const crypto = require('crypto');
 const JWT = require('jsonwebtoken');
-const { SECRET_TOKEN } = require('../config/serverConfig');
+const { SECRET_TOKEN, INTERNAL_SERVICE_SECRET } = require('../config/serverConfig');
+
+const hasValidInternalKey = (req) => {
+    const provided = req.headers['x-internal-service-key'];
+    if (!INTERNAL_SERVICE_SECRET || !provided || typeof provided !== 'string') {
+        return false;
+    }
+    const expectedBuf = Buffer.from(INTERNAL_SERVICE_SECRET);
+    const providedBuf = Buffer.from(provided);
+    if (expectedBuf.length !== providedBuf.length) {
+        return false;
+    }
+    return crypto.timingSafeEqual(expectedBuf, providedBuf);
+};
 
 const AuthenticUser = (req, res, next) => {
     try {
@@ -7,13 +21,14 @@ const AuthenticUser = (req, res, next) => {
         const forwardedRole = req.headers['x-user-role'];
         const forwardedEmail = req.headers['x-user-email'];
 
-        if (forwardedId) {
+        // Only trust forwarded identity headers when authenticated via internal service key
+        if (forwardedId && hasValidInternalKey(req)) {
             req.user = {
                 id: forwardedId,
                 userId: forwardedId,
                 _id: forwardedId,
                 email: forwardedEmail,
-                role: forwardedRole
+                role: forwardedRole || 'customer'
             };
             return next();
         }
@@ -60,4 +75,21 @@ const AuthenticUser = (req, res, next) => {
     }
 };
 
+const requireRole = (...allowedRoles) => {
+    return (req, res, next) => {
+        const userRole = req.user?.role;
+        if (!userRole || !allowedRoles.includes(userRole)) {
+            return res.status(403).json({
+                success: false,
+                message: 'Forbidden: insufficient permissions',
+                errorCode: 'FORBIDDEN',
+                data: {}
+            });
+        }
+        return next();
+    };
+};
+
 module.exports = AuthenticUser;
+module.exports.AuthenticUser = AuthenticUser;
+module.exports.requireRole = requireRole;
