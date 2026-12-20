@@ -195,6 +195,95 @@ class ReturnController {
       return next(error);
     }
   }
+
+  async evaluateAgentRefund(req, res, next) {
+    try {
+      const userId = req.user.id || req.user.userId;
+      const authorization = req.headers.authorization;
+      const idempotencyKey = req.headers["idempotency-key"] || req.body.idempotencyKey;
+      const correlationId = req.correlationId || req.headers["x-correlation-id"] || req.body.correlationId;
+
+      // Strip privileged/amount fields so callers or LLMs can never override server calculation
+      const safePayload = {
+        orderId: req.body.orderId,
+        items: req.body.items,
+        reason: req.body.reason,
+        reasonCategory: req.body.reasonCategory,
+        pickupAddress: req.body.pickupAddress,
+        aiSummary: req.body.aiSummary,
+        policyCitations: req.body.policyCitations,
+        sessionId: req.body.sessionId,
+        idempotencyKey,
+        correlationId,
+      };
+
+      const result = await this.returnService.evaluateAndSubmitAgentRefund(
+        userId,
+        safePayload,
+        authorization
+      );
+
+      const statusCode = result.decision === "ESCALATED_TO_HUMAN" ? 202 : 200;
+      return res.status(statusCode).json({
+        success: true,
+        message: `Refund policy decision: ${result.decision}`,
+        data: result,
+        error: {},
+      });
+    } catch (error) {
+      return next(error);
+    }
+  }
+
+  async getReviewQueue(req, res, next) {
+    try {
+      const tickets = await this.returnService.getReviewQueue();
+      return res.status(200).json({
+        success: true,
+        message: "Human review queue fetched successfully",
+        data: tickets,
+        error: {},
+      });
+    } catch (error) {
+      return next(error);
+    }
+  }
+
+  async approveReviewTicket(req, res, next) {
+    try {
+      const returnId = req.params.id;
+      const idempotencyKey = req.headers["idempotency-key"] || req.body.idempotencyKey;
+      const ticket = await this.returnService.approveReviewTicket(returnId, req.user, {
+        ...req.body,
+        idempotencyKey,
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: "Review ticket approved and refund processed",
+        data: ticket,
+        error: {},
+      });
+    } catch (error) {
+      return next(error);
+    }
+  }
+
+  async rejectReviewTicket(req, res, next) {
+    try {
+      const returnId = req.params.id;
+      const ticket = await this.returnService.rejectReviewTicket(returnId, req.user, req.body);
+
+      return res.status(200).json({
+        success: true,
+        message: "Review ticket rejected",
+        data: ticket,
+        error: {},
+      });
+    } catch (error) {
+      return next(error);
+    }
+  }
 }
 
 module.exports = ReturnController;

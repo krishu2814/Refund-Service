@@ -22,6 +22,23 @@ class ReturnRepository {
     return await Return.findOne({ idempotencyKey });
   }
 
+  async getRecentAutoRefundCount(userId, sinceDate) {
+    return await Return.countDocuments({
+      userId: String(userId),
+      decisionMode: "AI_AUTO",
+      status: "REFUND_PROCESSED",
+      createdAt: { $gte: sinceDate },
+    });
+  }
+
+  async getReviewQueue(filter = {}) {
+    return await Return.find({
+      status: "PENDING_HUMAN_REVIEW",
+      "humanReview.status": "PENDING_REVIEW",
+      ...filter,
+    }).sort({ createdAt: 1 });
+  }
+
   async getAllReturns(filter = {}) {
     return await Return.find(filter).sort({ createdAt: -1 });
   }

@@ -1,7 +1,10 @@
 const ReturnRepository = require("../repository/return-repository");
 const OrderClient = require("../clients/order-client");
+const ProductClient = require("../clients/product-client");
+const PaymentClient = require("../clients/payment-client");
 const PaymentGateway = require("../utils/payment-gateway");
 const ShippingLabelUtil = require("../utils/shipping-label");
+const RefundPolicyEngine = require("./refund-policy-engine");
 const { publishEvent } = require("../config/rabbitmq");
 const { DEFAULT_CURRENCY } = require("../config/serverConfig");
 const {
@@ -14,10 +17,21 @@ const {
 const roundMoney = (val) => Math.round(Number(val) * 100) / 100;
 
 class ReturnService {
-  constructor({ returnRepository, orderClient, paymentGateway, eventPublisher } = {}) {
+  constructor({
+    returnRepository,
+    orderClient,
+    productClient,
+    paymentClient,
+    paymentGateway,
+    policyEngine,
+    eventPublisher,
+  } = {}) {
     this.returnRepository = returnRepository || new ReturnRepository();
     this.orderClient = orderClient || new OrderClient();
+    this.productClient = productClient || new ProductClient();
+    this.paymentClient = paymentClient || new PaymentClient();
     this.paymentGateway = paymentGateway || PaymentGateway;
+    this.policyEngine = policyEngine || new RefundPolicyEngine();
     this.eventPublisher = eventPublisher || publishEvent;
   }
 
@@ -426,6 +440,422 @@ class ReturnService {
     }
 
     return returnRecord.shippingLabel;
+  }
+
+  /**
+   * Policy-grounded AI refund evaluation entrypoint.
+   * Deliberately ignores any caller/LLM-supplied refundAmount, currency, userId, or status.
+   */
+  async evaluateAndSubmitAgentRefund(userId, payload, authorization) {
+    const {
+      orderId,
+      items,
+      reason,
+      reasonCategory = "OTHER",
+      pickupAddress,
+      aiSummary = {},
+      policyCitations = [],
+      idempotencyKey = null,
+      correlationId = null,
+      sessionId = null,
+      now = new Date(),
+    } = payload || {};
+
+    if (!orderId) {
+      throw new BadRequestError("Order ID is required");
+    }
+    if (!reason || String(reason).trim().length === 0) {
+      throw new BadRequestError("Return reason is required");
+    }
+
+    // 1. Idempotency replay protection
+    if (idempotencyKey) {
+      const existing = await this.returnRepository.getReturnByIdempotencyKey(idempotencyKey);
+      if (existing) {
+        return {
+          idempotentReplay: true,
+          decision: existing.policyDecision?.decision || (existing.status === "REFUND_PROCESSED" ? "AUTO_APPROVED" : "ESCALATED_TO_HUMAN"),
+          returnRecord: existing,
+        };
+      }
+    }
+
+    // 2. Fetch authoritative Order record (fail closed)
+    const order = await this.orderClient.getOrder(orderId, authorization, correlationId);
+    if (!order) {
+      throw new NotFoundError("Order not found");
+    }
+    if (String(order.userId) !== String(userId)) {
+      throw new ForbiddenError("Order does not belong to this user");
+    }
+
+    // Default to full order items if caller did not select specific items
+    const requestedItems =
+      Array.isArray(items) && items.length > 0
+        ? items
+        : (order.items || []).map((i) => ({ productId: i.productId, quantity: i.quantity }));
+
+    // 3. Reconcile against existing returns & compute authoritative prorated refundable amount
+    const existingReturns = await this.returnRepository.getReturnsByOrderId(orderId);
+    const { authoritativeItems, authoritativeAmount } =
+      this._buildAuthoritativeItemsAndAmount(order, requestedItems, existingReturns);
+
+    const currency = (order.currency || DEFAULT_CURRENCY || "INR").toUpperCase();
+
+    // 4. Fetch authoritative Payment & Product metadata (fail safe -> ESCALATED_TO_HUMAN on outage)
+    let payment = null;
+    let paymentLookupError = false;
+    try {
+      payment = await this.paymentClient.getPaymentByOrderId(orderId, authorization, correlationId);
+    } catch (err) {
+      paymentLookupError = true;
+    }
+
+    const productDetailsMap = new Map();
+    let productLookupError = false;
+    for (const item of authoritativeItems) {
+      try {
+        const product = await this.productClient.getProduct(item.productId, correlationId);
+        if (product) {
+          productDetailsMap.set(String(item.productId), product);
+        }
+      } catch (err) {
+        productLookupError = true;
+        break;
+      }
+    }
+
+    // 5. Recent auto-refund velocity count (past 30 days)
+    const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+    const recentAutoRefundCount = await this.returnRepository.getRecentAutoRefundCount(userId, thirtyDaysAgo);
+
+    // 6. Run deterministic policy engine (defense-in-depth — pure backend code)
+    const verdict = this.policyEngine.evaluate({
+      authenticatedUserId: userId,
+      order,
+      payment,
+      paymentLookupError,
+      productDetailsMap,
+      productLookupError,
+      requestedItems: authoritativeItems,
+      computedAmount: authoritativeAmount,
+      currency,
+      reason: String(reason).trim(),
+      reasonCategory,
+      recentAutoRefundCount,
+      now,
+    });
+
+    const sanitizedCitations = Array.isArray(policyCitations)
+      ? policyCitations.slice(0, 10).map((c) => ({
+          policyId: String(c.policyId || ""),
+          section: String(c.section || ""),
+          title: String(c.title || ""),
+          version: String(c.version || verdict.policyVersion),
+          excerpt: String(c.excerpt || "").slice(0, 400),
+        }))
+      : [];
+
+    const sanitizedSummary = {
+      draftSummary: String(aiSummary?.draftSummary || verdict.summary).slice(0, 1500),
+      damageClaim: String(aiSummary?.damageClaim || "").slice(0, 500),
+      recommendedAction: verdict.decision,
+      model: String(aiSummary?.model || ""),
+      sessionId: sessionId || aiSummary?.sessionId || "",
+    };
+
+    const baseRecord = {
+      orderId: String(orderId),
+      userId: String(userId),
+      items: authoritativeItems,
+      reason: String(reason).trim().slice(0, 1000),
+      reasonCategory: [
+        "DAMAGED",
+        "DEFECTIVE",
+        "WRONG_ITEM",
+        "MISSING_PARTS",
+        "NOT_AS_DESCRIBED",
+        "CHANGED_MIND",
+        "OTHER",
+      ].includes(String(reasonCategory).toUpperCase())
+        ? String(reasonCategory).toUpperCase()
+        : "OTHER",
+      originalAmount: authoritativeAmount,
+      refundAmount: verdict.decision === "AUTO_APPROVED" ? authoritativeAmount : 0,
+      currency,
+      refundType: authoritativeAmount >= Number(order.totalAmount || 0) ? "FULL" : "PARTIAL",
+      paymentMethod: payment?.paymentMethod || order.paymentMethod || "CARD",
+      paymentGateway: payment?.gateway || order.paymentGateway || "Original_Payment",
+      pickupDetails: {
+        pickupAddress: pickupAddress || order.deliveryAddress || "Customer Address",
+        courierPartner: "Standard Logistics",
+      },
+      policyDecision: {
+        decision: verdict.decision,
+        reasonCode: verdict.reasonCode,
+        policyVersion: verdict.policyVersion,
+        evaluatedAt: verdict.evaluatedAt,
+        summary: verdict.summary,
+        ruleEvaluations: verdict.ruleEvaluations,
+        citations: sanitizedCitations,
+      },
+      aiSummary: sanitizedSummary,
+      agentTraceId: correlationId || sessionId || null,
+      correlationId: correlationId || null,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+    };
+
+    // 7. Execute deterministic outcome branch
+    if (verdict.decision === "AUTO_APPROVED") {
+      try {
+        const gatewayResult = await this.paymentGateway.processRefund({
+          amount: authoritativeAmount,
+          currency,
+          paymentGateway: baseRecord.paymentGateway,
+          originalPaymentId: payment?.gatewayPaymentId || payment?.transactionId || orderId,
+          idempotencyKey: idempotencyKey || `auto_${orderId}_${Date.now()}`,
+        });
+
+        const returnRecord = await this.returnRepository.createReturn({
+          ...baseRecord,
+          status: "REFUND_PROCESSED",
+          decisionMode: "AI_AUTO",
+          refundAmount: authoritativeAmount,
+          paymentGateway: gatewayResult.gateway,
+          refundTransactionId: gatewayResult.refundTransactionId,
+          humanReview: { status: "NOT_REQUIRED" },
+        });
+
+        await this.eventPublisher("REFUND_PROCESSED", {
+          event: "REFUND_PROCESSED",
+          returnId: returnRecord._id,
+          orderId: returnRecord.orderId,
+          userId: returnRecord.userId,
+          refundAmount: authoritativeAmount,
+          currency,
+          refundType: returnRecord.refundType,
+          refundTransactionId: gatewayResult.refundTransactionId,
+          paymentGateway: gatewayResult.gateway,
+          decisionMode: "AI_AUTO",
+          correlationId,
+          timestamp: new Date().toISOString(),
+        });
+
+        return {
+          idempotentReplay: false,
+          decision: "AUTO_APPROVED",
+          verdict,
+          returnRecord,
+        };
+      } catch (gatewayErr) {
+        // Fail safe: if payment gateway refund fails, route to human review instead of failing silently
+        const escalatedRecord = await this.returnRepository.createReturn({
+          ...baseRecord,
+          status: "PENDING_HUMAN_REVIEW",
+          decisionMode: "AI_ESCALATED",
+          refundAmount: 0,
+          policyDecision: {
+            ...baseRecord.policyDecision,
+            decision: "ESCALATED_TO_HUMAN",
+            reasonCode: "GATEWAY_REFUND_FAILED",
+            summary: `Auto-refund approved by policy but payment gateway failed: ${gatewayErr.message}. Escalated for manual retry.`,
+          },
+          humanReview: { status: "PENDING_REVIEW" },
+        });
+
+        await this.eventPublisher("REFUND_ESCALATED", {
+          event: "REFUND_ESCALATED",
+          returnId: escalatedRecord._id,
+          orderId: escalatedRecord.orderId,
+          userId: escalatedRecord.userId,
+          computedAmount: authoritativeAmount,
+          currency,
+          reasonCode: "GATEWAY_REFUND_FAILED",
+          summary: escalatedRecord.policyDecision.summary,
+          correlationId,
+          timestamp: new Date().toISOString(),
+        });
+
+        return {
+          idempotentReplay: false,
+          decision: "ESCALATED_TO_HUMAN",
+          verdict: escalatedRecord.policyDecision,
+          returnRecord: escalatedRecord,
+        };
+      }
+    }
+
+    if (verdict.decision === "DENIED") {
+      const deniedRecord = await this.returnRepository.createReturn({
+        ...baseRecord,
+        status: "REJECTED",
+        decisionMode: "AI_DENIED",
+        refundAmount: 0,
+        humanReview: { status: "NOT_REQUIRED" },
+      });
+
+      await this.eventPublisher("REFUND_DENIED", {
+        event: "REFUND_DENIED",
+        returnId: deniedRecord._id,
+        orderId: deniedRecord.orderId,
+        userId: deniedRecord.userId,
+        computedAmount: authoritativeAmount,
+        currency,
+        reasonCode: verdict.reasonCode,
+        summary: verdict.summary,
+        correlationId,
+        timestamp: new Date().toISOString(),
+      });
+
+      return {
+        idempotentReplay: false,
+        decision: "DENIED",
+        verdict,
+        returnRecord: deniedRecord,
+      };
+    }
+
+    // Default safe path: ESCALATED_TO_HUMAN
+    const escalatedRecord = await this.returnRepository.createReturn({
+      ...baseRecord,
+      status: "PENDING_HUMAN_REVIEW",
+      decisionMode: "AI_ESCALATED",
+      refundAmount: 0,
+      humanReview: { status: "PENDING_REVIEW" },
+    });
+
+    await this.eventPublisher("REFUND_ESCALATED", {
+      event: "REFUND_ESCALATED",
+      returnId: escalatedRecord._id,
+      orderId: escalatedRecord.orderId,
+      userId: escalatedRecord.userId,
+      computedAmount: authoritativeAmount,
+      currency,
+      reasonCode: verdict.reasonCode,
+      summary: verdict.summary,
+      correlationId,
+      timestamp: new Date().toISOString(),
+    });
+
+    return {
+      idempotentReplay: false,
+      decision: "ESCALATED_TO_HUMAN",
+      verdict,
+      returnRecord: escalatedRecord,
+    };
+  }
+
+  async getReviewQueue(filter = {}) {
+    return await this.returnRepository.getReviewQueue(filter);
+  }
+
+  async approveReviewTicket(returnId, adminUser, reviewData = {}) {
+    const returnRecord = await this.returnRepository.getReturnById(returnId);
+    if (!returnRecord) {
+      throw new NotFoundError("Return ticket not found");
+    }
+    if (returnRecord.status !== "PENDING_HUMAN_REVIEW") {
+      throw new BadRequestError(
+        `Cannot approve ticket in status ${returnRecord.status}; expected PENDING_HUMAN_REVIEW`
+      );
+    }
+
+    let refundAmount = roundMoney(returnRecord.originalAmount);
+    let refundType = "FULL";
+    if (reviewData.refundAmount !== undefined && reviewData.refundAmount !== null) {
+      const requested = roundMoney(reviewData.refundAmount);
+      if (Number.isNaN(requested) || requested <= 0) {
+        throw new BadRequestError("Refund amount must be a positive number");
+      }
+      if (requested > Number(returnRecord.originalAmount)) {
+        throw new BadRequestError(
+          `Refund amount (${requested}) cannot exceed returnable amount (${returnRecord.originalAmount})`
+        );
+      }
+      refundAmount = requested;
+      if (requested < Number(returnRecord.originalAmount)) {
+        refundType = "PARTIAL";
+      }
+    }
+
+    const currency = (returnRecord.currency || DEFAULT_CURRENCY || "INR").toUpperCase();
+    const idempotencyKey = reviewData.idempotencyKey || `review_approve_${returnId}`;
+
+    const gatewayResult = await this.paymentGateway.processRefund({
+      amount: refundAmount,
+      currency,
+      paymentGateway: reviewData.paymentGateway || returnRecord.paymentGateway || "Original_Payment",
+      originalPaymentId: reviewData.originalPaymentId || returnRecord.orderId,
+      idempotencyKey,
+    });
+
+    returnRecord.status = "REFUND_PROCESSED";
+    returnRecord.refundAmount = refundAmount;
+    returnRecord.refundType = refundType;
+    returnRecord.paymentGateway = gatewayResult.gateway;
+    returnRecord.refundTransactionId = gatewayResult.refundTransactionId;
+    returnRecord.humanReview = {
+      status: "APPROVED",
+      reviewedBy: String(adminUser?.email || adminUser?.id || "admin"),
+      reviewedAt: new Date(),
+      resolutionNotes: String(reviewData.resolutionNotes || "Approved after human review").slice(0, 1000),
+    };
+    await returnRecord.save();
+
+    await this.eventPublisher("REFUND_PROCESSED", {
+      event: "REFUND_PROCESSED",
+      returnId: returnRecord._id,
+      orderId: returnRecord.orderId,
+      userId: returnRecord.userId,
+      refundAmount,
+      currency,
+      refundType,
+      refundTransactionId: gatewayResult.refundTransactionId,
+      paymentGateway: gatewayResult.gateway,
+      decisionMode: "AI_ESCALATED_APPROVED",
+      correlationId: returnRecord.correlationId,
+      timestamp: new Date().toISOString(),
+    });
+
+    return returnRecord;
+  }
+
+  async rejectReviewTicket(returnId, adminUser, reviewData = {}) {
+    const returnRecord = await this.returnRepository.getReturnById(returnId);
+    if (!returnRecord) {
+      throw new NotFoundError("Return ticket not found");
+    }
+    if (returnRecord.status !== "PENDING_HUMAN_REVIEW") {
+      throw new BadRequestError(
+        `Cannot reject ticket in status ${returnRecord.status}; expected PENDING_HUMAN_REVIEW`
+      );
+    }
+
+    const notes = String(reviewData.resolutionNotes || "Rejected after human policy review").slice(0, 1000);
+    returnRecord.status = "REJECTED";
+    returnRecord.refundAmount = 0;
+    returnRecord.humanReview = {
+      status: "REJECTED",
+      reviewedBy: String(adminUser?.email || adminUser?.id || "admin"),
+      reviewedAt: new Date(),
+      resolutionNotes: notes,
+    };
+    await returnRecord.save();
+
+    await this.eventPublisher("REFUND_DENIED", {
+      event: "REFUND_DENIED",
+      returnId: returnRecord._id,
+      orderId: returnRecord.orderId,
+      userId: returnRecord.userId,
+      computedAmount: returnRecord.originalAmount,
+      currency: returnRecord.currency || DEFAULT_CURRENCY || "INR",
+      reasonCode: "HUMAN_REVIEW_REJECTED",
+      summary: notes,
+      correlationId: returnRecord.correlationId,
+      timestamp: new Date().toISOString(),
+    });
+
+    return returnRecord;
   }
 }
 

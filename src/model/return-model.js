@@ -42,6 +42,8 @@ const returnSchema = new mongoose.Schema(
       type: String,
       enum: [
         "RETURN_REQUESTED",
+        "AUTO_APPROVED",
+        "PENDING_HUMAN_REVIEW",
         "PICKUP_SCHEDULED",
         "ITEM_INSPECTED",
         "REFUND_PROCESSED",
@@ -49,6 +51,77 @@ const returnSchema = new mongoose.Schema(
         "CANCELLED",
       ],
       default: "RETURN_REQUESTED",
+      index: true,
+    },
+    reasonCategory: {
+      type: String,
+      enum: [
+        "DAMAGED",
+        "DEFECTIVE",
+        "WRONG_ITEM",
+        "MISSING_PARTS",
+        "NOT_AS_DESCRIBED",
+        "CHANGED_MIND",
+        "OTHER",
+      ],
+      default: "OTHER",
+    },
+    decisionMode: {
+      type: String,
+      enum: ["MANUAL", "AI_AUTO", "AI_ESCALATED", "AI_DENIED"],
+      default: "MANUAL",
+      index: true,
+    },
+    policyDecision: {
+      decision: {
+        type: String,
+        enum: ["AUTO_APPROVED", "ESCALATED_TO_HUMAN", "DENIED"],
+      },
+      reasonCode: { type: String },
+      policyVersion: { type: String },
+      evaluatedAt: { type: Date },
+      summary: { type: String },
+      ruleEvaluations: [
+        {
+          rule: { type: String },
+          passed: { type: Boolean },
+          severity: { type: String },
+          actual: { type: mongoose.Schema.Types.Mixed },
+          expected: { type: mongoose.Schema.Types.Mixed },
+          policyId: { type: String },
+          detail: { type: String },
+        },
+      ],
+      citations: [
+        {
+          policyId: { type: String },
+          section: { type: String },
+          title: { type: String },
+          version: { type: String },
+          excerpt: { type: String },
+        },
+      ],
+    },
+    aiSummary: {
+      draftSummary: { type: String },
+      damageClaim: { type: String },
+      recommendedAction: { type: String },
+      model: { type: String },
+      sessionId: { type: String },
+    },
+    humanReview: {
+      status: {
+        type: String,
+        enum: ["NOT_REQUIRED", "PENDING_REVIEW", "APPROVED", "REJECTED"],
+        default: "NOT_REQUIRED",
+        index: true,
+      },
+      reviewedBy: { type: String },
+      reviewedAt: { type: Date },
+      resolutionNotes: { type: String },
+    },
+    agentTraceId: {
+      type: String,
       index: true,
     },
     originalAmount: {
